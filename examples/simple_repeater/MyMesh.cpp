@@ -1343,7 +1343,7 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   uptime_millis = 0;
   next_local_advert = next_flood_advert = 0;
   dirty_contacts_expiry = 0;
-  set_radio_at = revert_radio_at = 0;
+  set_radio_at = revert_radio_at = antenna_off_at = 0;
   observer_rx_packets = 0;
   observer_mqtt_published = 0;
   observer_path_next = 0;
@@ -1485,7 +1485,9 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
   StrHelper::strncpy(_prefs.wifi_password, MQTT_OBSERVER_WIFI_PASSWORD, sizeof(_prefs.wifi_password));
   StrHelper::strncpy(_prefs.mqtt_host, MQTT_OBSERVER_HOST, sizeof(_prefs.mqtt_host));
   StrHelper::strncpy(_prefs.mqtt_username, MQTT_OBSERVER_USERNAME, sizeof(_prefs.mqtt_username));
+#ifndef MQTT_OBSERVER_DUTCH
   StrHelper::strncpy(_prefs.mqtt_password, MQTT_OBSERVER_PASSWORD, sizeof(_prefs.mqtt_password));
+#endif
   StrHelper::strncpy(_prefs.mqtt_topic, MQTT_OBSERVER_TOPIC, sizeof(_prefs.mqtt_topic));
 #endif
 
@@ -1517,6 +1519,17 @@ void MyMesh::begin(FILESYSTEM *fs) {
   _fs = fs;
   // load persisted prefs
   _cli.loadPrefs(_fs);
+#if defined(WITH_MQTT_OBSERVER) && defined(MQTT_OBSERVER_DUTCH)
+  // Migrate only the retired broker, preserving WiFi, identity, topic and opt-in.
+  if (strcmp(_prefs.mqtt_host, "mqtt.meshcorenetz.de") == 0) {
+    StrHelper::strncpy(_prefs.mqtt_host, MQTT_OBSERVER_HOST, sizeof(_prefs.mqtt_host));
+    _prefs.mqtt_port = MQTT_OBSERVER_PORT;
+    _prefs.mqtt_tls = 1;
+    memset(_prefs.mqtt_username, 0, sizeof(_prefs.mqtt_username));
+    memset(_prefs.mqtt_password, 0, sizeof(_prefs.mqtt_password));
+    _cli.savePrefs(_fs);
+  }
+#endif
   acl.load(_fs, self_id);
   // TODO: key_store.begin();
   region_map.load(_fs);
@@ -3159,25 +3172,30 @@ void MyMesh::resetObserverLiveStats() {
   OBSERVER_UNLOCK();
 }
 
-void MyMesh::hibernate() {
+void MyMesh::hibernate(bool enable_button_wakeup) {
+  radio_driver.powerOff();
+
+  if (!enable_button_wakeup && _ui_task) {
+    _ui_task->renderAntennaOffScreen();
+  }
+
 #if defined(WITH_MQTT_OBSERVER)
   mqtt_observer.end();
 #endif
-  radio_driver.powerOff();
 
 #if defined(ESP32) && defined(PIN_USER_BTN)
   esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-
-  rtc_gpio_pullup_en((gpio_num_t)PIN_USER_BTN);
-  rtc_gpio_pulldown_dis((gpio_num_t)PIN_USER_BTN);
-  rtc_gpio_set_direction((gpio_num_t)PIN_USER_BTN, RTC_GPIO_MODE_INPUT_ONLY);
-
+  if (enable_button_wakeup) {
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    rtc_gpio_pullup_en((gpio_num_t)PIN_USER_BTN);
+    rtc_gpio_pulldown_dis((gpio_num_t)PIN_USER_BTN);
+    rtc_gpio_set_direction((gpio_num_t)PIN_USER_BTN, RTC_GPIO_MODE_INPUT_ONLY);
 #if defined(ESP_EXT1_WAKEUP_ANY_LOW)
-  esp_sleep_enable_ext1_wakeup(1ULL << PIN_USER_BTN, ESP_EXT1_WAKEUP_ANY_LOW);
+    esp_sleep_enable_ext1_wakeup(1ULL << PIN_USER_BTN, ESP_EXT1_WAKEUP_ANY_LOW);
 #else
-  esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_USER_BTN, 0);
+    esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_USER_BTN, 0);
 #endif
+  }
   esp_deep_sleep_start();
 #else
   if (_board) _board->sleep(0);
@@ -3418,6 +3436,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
       _ui_task->setRemoteMode(true);
       strcpy(reply, "Remote on");
     }
+  } else if (strcmp(command, "antenna.off") == 0 || strcmp(command, "antenna off") == 0) {
+    const uint8_t delay_secs = sender_timestamp == 0 ? 1 : 5;
+    antenna_off_at = futureMillis((unsigned long)delay_secs * 1000UL);
+    snprintf(reply, 160, "OK - radio off in %us; wake with RESET", (unsigned int)delay_secs);
   } else if (strcmp(command, "remote off") == 0 || strcmp(command, "remote.off") == 0) {
     if (!_ui_task) {
       strcpy(reply, "Err - display n/a");
@@ -3433,6 +3455,19 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
                _ui_task->isRemoteMode() ? "on" : "off",
                (unsigned int)_ui_task->currentScreen(),
                UITask::screenName(_ui_task->currentScreen()));
+    }
+  } else if (strcmp(command, "show.cycle") == 0 || strcmp(command, "show cycle") == 0 ||
+             strcmp(command, "show.cycle on") == 0 || strcmp(command, "show cycle on") == 0 ||
+             strcmp(command, "show.cycle off") == 0 || strcmp(command, "show cycle off") == 0) {
+    if (!_ui_task) {
+      strcpy(reply, "Err - display n/a");
+    } else {
+      bool enabled = _ui_task->isCycleMode();
+      if (strcmp(command, "show.cycle on") == 0 || strcmp(command, "show cycle on") == 0) enabled = true;
+      else if (strcmp(command, "show.cycle off") == 0 || strcmp(command, "show cycle off") == 0) enabled = false;
+      else enabled = !enabled;
+      if (!_ui_task->setCycleMode(enabled)) strcpy(reply, "Err - cycle n/a");
+      else snprintf(reply, 160, "Show cycle %s (15s)", enabled ? "on" : "off");
     }
   } else if (strcmp(command, "show.status") == 0 || strcmp(command, "show status") == 0) {
     if (!_ui_task || !_ui_task->showScreenByName("status")) strcpy(reply, "Err - bad screen");
@@ -3564,8 +3599,9 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     setObserverMqttEnabled(false);
     strcpy(reply, "MQTT off");
   } else if (strcmp(command, "mqtt status") == 0 || strcmp(command, "mqtt.status") == 0) {
-    snprintf(reply, 160, "MQTT:%s running:%u host:%s", getObserverMqttStatus(),
-             (unsigned int)mqtt_observer.isRunning(), _prefs.mqtt_host);
+    snprintf(reply, 160, "MQTT:%s running:%u host:%s code:%d err:%s", getObserverMqttStatus(),
+             (unsigned int)mqtt_observer.isRunning(), _prefs.mqtt_host,
+             getObserverMqttState(), getObserverMqttLastError());
   }
 #endif
 #ifdef ENABLE_OBSERVER_SAVEPOINTS
@@ -3744,6 +3780,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
            strcmp(command, "wp.help") == 0 || strcmp(command, "help wp") == 0) {
     StrHelper::strncpy(reply,
                        "diag\n"
+                       "antenna.off (RESET to wake)\n"
                        "remote.on/off/status\n"
                        "show.* (help show)\n"
                        "ap/view/mqtt .on/off/status\n"
@@ -3755,6 +3792,7 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
                        "show.status/paths/heards\n"
                        "show.heatstrip/load\n"
                        "show.savepoints/scopes/mqtt\n"
+                       "show.cycle [on/off] (15s)\n"
                        "show.next/prev/refresh/current",
                        160);
   } else if (strcmp(command, "help sp") == 0 || strcmp(command, "sp.help") == 0) {
@@ -3792,6 +3830,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
 }
 
 void MyMesh::loop() {
+  if (antenna_off_at && millisHasNowPassed(antenna_off_at)) {
+    antenna_off_at = 0;
+    hibernate(false);
+  }
 #if defined(ENABLE_OBSERVER_WEB_AP) && defined(ESP32)
   setObserverHealthPhase(48);
   updateObserverWebMetrics();

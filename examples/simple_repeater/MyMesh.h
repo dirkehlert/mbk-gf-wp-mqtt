@@ -164,6 +164,7 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
 #endif
   CayenneLPP telemetry;
   unsigned long set_radio_at, revert_radio_at;
+  unsigned long antenna_off_at;
   float pending_freq;
   float pending_bw;
   uint8_t pending_sf;
@@ -395,7 +396,7 @@ public:
   }
 #endif
   void resetObserverLiveStats();
-  void hibernate();
+  void hibernate(bool enable_button_wakeup = true);
 #if defined(ENABLE_OBSERVER_WEB_AP) && defined(ESP32)
   bool startObserverWebAp(char* status, size_t status_size);
   void stopObserverWebAp();

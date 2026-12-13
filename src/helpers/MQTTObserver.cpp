@@ -1,6 +1,10 @@
 #include "MQTTObserver.h"
 
 #ifdef WITH_MQTT_OBSERVER
+#ifdef MQTT_OBSERVER_DUTCH
+#include "MQTTAuth.h"
+#include <time.h>
+#endif
 
 #include <Mesh.h>
 #include <RTClib.h>
@@ -53,7 +57,9 @@
 MQTTObserver::MQTTObserver(NodePrefs *prefs, mesh::LocalIdentity *identity)
     : _prefs(prefs),
       _identity(identity),
+#ifndef MQTT_OBSERVER_DUTCH
       _mqtt(_plain_client),
+#endif
       _next_wifi_attempt(0),
       _next_mqtt_attempt(0),
       _packets_published(0),
@@ -77,10 +83,16 @@ void MQTTObserver::begin() {
   }
 
   WiFi.mode(WIFI_STA);
+#ifdef MQTT_OBSERVER_DUTCH
+  _mqtt.disconnect();
+  _dutch_pending = false;
+  _ntp_started = false;
+#else
   if (_prefs->mqtt_tls) {
     _secure_client.setInsecure();
   }
   _mqtt.setClient(activeClient());
+#endif
   _mqtt.setServer(_prefs->mqtt_host, _prefs->mqtt_port);
   _mqtt.setBufferSize(MQTT_OBSERVER_BUFFER_SIZE);
   _next_wifi_attempt = 0;
@@ -94,8 +106,11 @@ void MQTTObserver::begin() {
 void MQTTObserver::disconnectMqtt() {
   if (_mqtt.connected()) {
     publishStatus(false, 0, false);
-    _mqtt.disconnect();
   }
+  _mqtt.disconnect();
+#ifdef MQTT_OBSERVER_DUTCH
+  _dutch_pending = false;
+#endif
   _connect_announced = false;
 }
 
@@ -117,7 +132,7 @@ bool MQTTObserver::ensureWifi() {
   }
 
   unsigned long now = millis();
-  if (_next_wifi_attempt && now < _next_wifi_attempt) {
+  if (_next_wifi_attempt && (int32_t)(now - _next_wifi_attempt) < 0) {
     return false;
   }
 
@@ -166,8 +181,31 @@ void MQTTObserver::formatStatusTopic(char *topic, size_t len) const {
   }
 }
 
+void MQTTObserver::announceMqttConnection(uint32_t timestamp) {
+  publishStatus(true, timestamp, false);
+  publishStatus(true, timestamp, true);
+  publishSelfAdvert(timestamp);
+  _connect_announced = true;
+  _last_status_publish = millis();
+}
+
 bool MQTTObserver::ensureMqtt(uint32_t timestamp) {
+#ifdef MQTT_OBSERVER_DUTCH
+  // Renew a one-hour token before expiry, also on long-lived connections.
+  if (_mqtt.connected() && (uint32_t)(millis() - _token_issued_ms) >= 3000000UL) {
+    disconnectMqtt();
+    _next_mqtt_attempt = 0;
+  }
+#endif
   if (_mqtt.connected()) {
+    _last_mqtt_state = 0;
+#ifdef MQTT_OBSERVER_DUTCH
+    _dutch_pending = false;
+#endif
+    if (!_connect_announced) {
+      _last_error[0] = 0;
+      announceMqttConnection(timestamp);
+    }
     if (strcmp(_last_error, "mqtt") == 0) {
       _last_error[0] = 0;
     }
@@ -179,8 +217,29 @@ bool MQTTObserver::ensureMqtt(uint32_t timestamp) {
     return false;
   }
 
+#ifdef MQTT_OBSERVER_DUTCH
+  if (_mqtt.connecting()) return false;
+  if (_dutch_pending) {
+    _dutch_pending = false;
+    _last_mqtt_state = _mqtt.state();
+    _mqtt_failures++;
+    strncpy(_last_error, _mqtt.tlsError() ? "tls" : "mqtt", sizeof(_last_error));
+    _next_mqtt_attempt = millis() + MQTT_OBSERVER_MQTT_RETRY_MS;
+  }
+  // TLS date validation and JWT iat/exp use the SNTP-synchronized system clock.
+  if (!_ntp_started) {
+    configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+    _ntp_started = true;
+  }
+  time_t utc = time(nullptr);
+  if (utc < 1700000000) {
+    strncpy(_last_error, "time", sizeof(_last_error));
+    _last_mqtt_state = -6;
+    return false;
+  }
+#endif
   unsigned long now = millis();
-  if (_next_mqtt_attempt && now < _next_mqtt_attempt) {
+  if (_next_mqtt_attempt && (int32_t)(now - _next_mqtt_attempt) < 0) {
     return false;
   }
 
@@ -189,12 +248,32 @@ bool MQTTObserver::ensureMqtt(uint32_t timestamp) {
   makeClientId(client_id, sizeof(client_id));
   formatStatusTopic(status_topic, sizeof(status_topic));
 
+  char pubkey[65];
+  bytesToHex(pubkey, _identity->pub_key, PUB_KEY_SIZE);
+  char will[128];
+  snprintf(will, sizeof(will), "{\"status\":\"offline\",\"origin_id\":\"%s\"}", pubkey);
+#ifdef MQTT_OBSERVER_DUTCH
+  char token[640], username[68];
+  if (!mqtt_auth::createToken(token, sizeof(token), *_identity, _prefs->mqtt_host, (uint32_t)utc)) {
+    strncpy(_last_error, "token", sizeof(_last_error));
+    _last_mqtt_state = -7;
+    _next_mqtt_attempt = now + MQTT_OBSERVER_MQTT_RETRY_MS;
+    return false;
+  }
+  snprintf(username, sizeof(username), "v1_%s", pubkey);
+  _token_issued_ms = now;
+  _mqtt.connect(client_id, username, token, status_topic, 0, true, will);
+  _last_mqtt_state = _mqtt.state();
+  _dutch_pending = true;
+  _next_mqtt_attempt = now + MQTT_OBSERVER_MQTT_RETRY_MS;
+  return false;
+#else
   bool ok;
   if (_prefs->mqtt_username[0] || _prefs->mqtt_password[0]) {
     ok = _mqtt.connect(client_id, _prefs->mqtt_username, _prefs->mqtt_password, status_topic, 0, true,
-                       "{\"status\":\"offline\"}");
+                       will);
   } else {
-    ok = _mqtt.connect(client_id, status_topic, 0, true, "{\"status\":\"offline\"}");
+    ok = _mqtt.connect(client_id, status_topic, 0, true, will);
   }
   _last_mqtt_state = _mqtt.state();
   if (!ok) {
@@ -205,14 +284,11 @@ bool MQTTObserver::ensureMqtt(uint32_t timestamp) {
     _last_error[0] = 0;
   }
   if (ok) {
-    publishStatus(true, timestamp, false);
-    publishStatus(true, timestamp, true);
-    publishSelfAdvert(timestamp);
-    _connect_announced = true;
-    _last_status_publish = millis();
+    announceMqttConnection(timestamp);
   }
   _next_mqtt_attempt = now + MQTT_OBSERVER_MQTT_RETRY_MS;
   return ok;
+#endif
 }
 
 void MQTTObserver::loop(uint32_t timestamp) {
@@ -280,12 +356,16 @@ bool MQTTObserver::publishStatus(bool online, uint32_t timestamp, bool detailed)
   formatStatusTopic(topic, sizeof(topic));
 
   if (!detailed) {
-    snprintf(payload, sizeof(payload), "{\"status\":\"%s\"}", online ? "online" : "offline");
+    char public_key[65];
+    bytesToHex(public_key, _identity->pub_key, PUB_KEY_SIZE);
+    snprintf(payload, sizeof(payload), "{\"status\":\"%s\",\"origin_id\":\"%s\"}",
+             online ? "online" : "offline", public_key);
   } else {
     char pubkey_hex[PUB_KEY_SIZE * 2 + 1];
     char timestamp_str[40];
     bytesToHex(pubkey_hex, _identity->pub_key, PUB_KEY_SIZE);
     formatTimestamp(timestamp_str, sizeof(timestamp_str), timestamp);
+    const char *origin = _prefs->node_name[0] ? _prefs->node_name : MQTT_OBSERVER_ORIGIN;
     snprintf(payload, sizeof(payload),
              "{\"status\":\"%s\",\"timestamp\":\"%s\",\"origin\":\"%s\",\"origin_id\":\"%s\","
              "\"radio\":\"%.3f,%u,%u,%u\",\"model\":\"%s\",\"firmware_version\":\"%s\","
@@ -293,7 +373,7 @@ bool MQTTObserver::publishStatus(bool online, uint32_t timestamp, bool detailed)
              "\"wifi_failures\":%lu,\"mqtt_failures\":%lu,\"uptime\":%lu}}",
              online ? "online" : "offline",
              timestamp_str,
-             MQTT_OBSERVER_ORIGIN,
+             origin,
              pubkey_hex,
              _prefs->freq,
              (uint32_t)_prefs->bw,
@@ -317,7 +397,12 @@ bool MQTTObserver::publishStatus(bool online, uint32_t timestamp, bool detailed)
     return false;
   }
 
-  if (_mqtt.publish(topic, payload, !detailed)) {
+#ifdef MQTT_OBSERVER_DUTCH
+  const bool retained = true;
+#else
+  const bool retained = !detailed;
+#endif
+  if (_mqtt.publish(topic, payload, retained)) {
     if (strcmp(_last_error, "publish") == 0 || strcmp(_last_error, "payload") == 0) {
       _last_error[0] = 0;
     }
@@ -372,6 +457,7 @@ bool MQTTObserver::publishSelfAdvert(uint32_t timestamp) {
 
 bool MQTTObserver::sendPacketZephCore(mesh::Packet *packet, bool rx_packet, int rssi, int snr_x4, uint32_t timestamp,
                                       int score_x1000, bool zero_hash) {
+  (void)score_x1000;
   uint8_t raw[MAX_TRANS_UNIT + 1];
   uint8_t hash[MAX_HASH_SIZE];
   uint8_t raw_len = packet->writeTo(raw);
@@ -382,6 +468,7 @@ bool MQTTObserver::sendPacketZephCore(mesh::Packet *packet, bool rx_packet, int 
   char timestamp_str[40];
   char time_str[16];
   char date_str[16];
+  char path_str[MAX_PATH_SIZE * 3];
   char payload[MQTT_OBSERVER_BUFFER_SIZE];
 
   bytesToHex(raw_hex, raw, raw_len);
@@ -396,27 +483,49 @@ bool MQTTObserver::sendPacketZephCore(mesh::Packet *packet, bool rx_packet, int 
   formatTime(time_str, sizeof(time_str), timestamp);
   formatDate(date_str, sizeof(date_str), timestamp);
   formatTopic(topic, sizeof(topic));
+  const char *origin = _prefs->node_name[0] ? _prefs->node_name : MQTT_OBSERVER_ORIGIN;
 
-  int len = snprintf(payload, sizeof(payload),
-                     "{\"type\":\"PACKET\",\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\","
-                     "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%u\","
-                     "\"packet_type\":\"%u\",\"route\":\"%s\",\"payload_len\":\"%u\",\"raw\":\"%s\","
-                     "\"SNR\":\"%d\",\"RSSI\":\"%d\",\"score\":\"%d\",\"hash\":\"%s\"}",
-                     MQTT_OBSERVER_ORIGIN,
-                     pubkey_hex,
-                     timestamp_str,
-                     rx_packet ? "rx" : "tx",
-                     time_str,
-                     date_str,
-                     (uint32_t)raw_len,
-                     (uint32_t)packet->getPayloadType(),
-                     packet->isRouteDirect() ? "D" : "F",
-                     (uint32_t)packet->payload_len,
-                     raw_hex,
-                     snrQuarterToInteger(snr_x4),
-                     (int32_t)rssi,
-                     (int32_t)score_x1000,
-                     hash_hex);
+  char route = 'U';
+  switch (packet->getRouteType()) {
+    case ROUTE_TYPE_TRANSPORT_FLOOD:  route = 'F'; break;
+    case ROUTE_TYPE_FLOOD:            route = 'F'; break;
+    case ROUTE_TYPE_DIRECT:           route = 'D'; break;
+    case ROUTE_TYPE_TRANSPORT_DIRECT: route = 'T'; break;
+  }
+
+  path_str[0] = 0;
+  if (route == 'D') {
+    size_t out = 0;
+    uint8_t path_bytes = packet->getPathByteLen();
+    for (uint8_t i = 0; i < path_bytes && out + 3 < sizeof(path_str); i++) {
+      if (i > 0) path_str[out++] = ',';
+      int written = snprintf(&path_str[out], sizeof(path_str) - out, "%02x", packet->path[i]);
+      if (written <= 0) break;
+      out += (size_t)written;
+    }
+    path_str[out] = 0;
+  }
+
+  int len;
+  if (route == 'D') {
+    len = snprintf(payload, sizeof(payload),
+                   "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
+                   "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%u\","
+                   "\"packet_type\":\"%u\",\"route\":\"%c\",\"payload_len\":\"%u\",\"raw\":\"%s\","
+                   "\"SNR\":\"%d\",\"RSSI\":\"%d\",\"hash\":\"%s\",\"path\":\"%s\"}",
+                   origin, pubkey_hex, timestamp_str, rx_packet ? "rx" : "tx", time_str, date_str,
+                   (uint32_t)raw_len, (uint32_t)packet->getPayloadType(), route, (uint32_t)packet->payload_len,
+                   raw_hex, snrQuarterToInteger(snr_x4), (int32_t)rssi, hash_hex, path_str);
+  } else {
+    len = snprintf(payload, sizeof(payload),
+                   "{\"origin\":\"%s\",\"origin_id\":\"%s\",\"timestamp\":\"%s\",\"type\":\"PACKET\","
+                   "\"direction\":\"%s\",\"time\":\"%s\",\"date\":\"%s\",\"len\":\"%u\","
+                   "\"packet_type\":\"%u\",\"route\":\"%c\",\"payload_len\":\"%u\",\"raw\":\"%s\","
+                   "\"SNR\":\"%d\",\"RSSI\":\"%d\",\"hash\":\"%s\"}",
+                   origin, pubkey_hex, timestamp_str, rx_packet ? "rx" : "tx", time_str, date_str,
+                   (uint32_t)raw_len, (uint32_t)packet->getPayloadType(), route, (uint32_t)packet->payload_len,
+                   raw_hex, snrQuarterToInteger(snr_x4), (int32_t)rssi, hash_hex);
+  }
 
   if (len <= 0 || len >= (int)sizeof(payload)) {
     _publish_failures++;

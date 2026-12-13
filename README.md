@@ -250,11 +250,13 @@ Die Weboberflaeche und die manuellen Lat/Lon-Felder bleiben parallel nutzbar.
 
 ## MQTT
 
-- Broker: `mqtt.meshcorenetz.de`
-- Port: `1883`
-- TLS: nein
-- Username: `observer`
-- Passwort: im Build als `MQTT_OBSERVER_PASSWORD` hinterlegt
+- Broker: `collector1.dutchmeshcore.nl`
+- Transport: MQTT 3.1.1 ueber WebSocket mit TLS (WSS), Port `443`, Pfad `/mqtt`
+- Alternative: `collector2.dutchmeshcore.nl` (manuell per `set mqtt.host ...`)
+- TLS: CA-Kette, Hostname und Gueltigkeitszeit werden geprueft
+- Username: `v1_{PUBLIC_KEY}` (automatisch)
+- Passwort: kurzlebiges, vom WP mit seinem Ed25519-Geraeteschluessel signiertes Token
+- Kein gemeinsames Broker-Passwort erforderlich; der private Schluessel bleibt auf dem WP
 - Topic:
 
 ```text
@@ -262,7 +264,31 @@ meshcore/BWE/{PUBLIC_KEY}/packets
 ```
 
 Der Platzhalter `{PUBLIC_KEY}` wird zur Laufzeit durch den Public Key des
-Geraets ersetzt.
+Geraets ersetzt. `BWE` bleibt als Standortcode fuer Braunschweig erhalten.
+
+Beim Update werden gespeicherte Einstellungen fuer `mqtt.meshcorenetz.de`
+automatisch auf Collector 1, Port 443 und TLS umgestellt. WLAN, Geraeteschluessel,
+Topic und der gespeicherte MQTT-Ein/Aus-Zustand bleiben erhalten. Andere manuell
+konfigurierte Broker werden nicht ueberschrieben. Der Dutch-Build verwendet immer
+WSS und Token-Anmeldung; fuer klassische TCP/Passwort-Broker ist ein Build ohne
+`MQTT_OBSERVER_DUTCH` erforderlich.
+
+Start: `mqtt.on`, danach `mqtt.status`. Die Ausgabe enthaelt jetzt `code` und
+`err`. `code:0` bedeutet verbunden, `-5` Verbindungsaufbau, `-6 err:time` wartet
+auf die Zeitsynchronisation (SNTP), `-7 err:token` bedeutet ungueltige Token-Eingaben.
+`err:tls` meldet einen TLS-Fehler, `4`/`5` eine vom Broker abgelehnte Anmeldung.
+Das WLAN muss DNS, HTTPS/WSS auf TCP 443 und SNTP auf UDP 123 erlauben.
+Tokens gelten eine Stunde und werden nach 50 Minuten durch Neuverbindung erneuert.
+
+Die Verbindung laeuft im ESP-IDF-MQTT-Task. Ausgehende Pakete werden ohne
+Socket-Wartezeit gepuffert; bei vollem Puffer werden MQTT-Pakete verworfen.
+Ein Broker-Ausfall darf keine LoRa-Aussendungen ausloesen.
+
+Protokollreferenzen:
+[DutchMeshCore-Konfiguration](https://toolbox.dutchmeshcore.nl/#/mcmqtt-toml),
+[Tokenformat](https://github.com/Cisien/meshcoretomqtt/blob/main/auth_token.py).
+Hostpruefung des echten Tokenencoders mit unabhaengiger OpenSSL-Signatur:
+`python3 tools/mqtt_auth_tests.py`.
 
 Aktueller Public Key des Geraets:
 
@@ -278,27 +304,33 @@ meshcore/BWE/A4F610572F1F4C77CC27483B9920C347B7070B9471C8B24C413324BED5146EA8/pa
 
 ## MQTT Payload
 
-Die Firmware publiziert derzeit kompakte JSON-Nachrichten:
+Die Firmware publiziert Analyzer-kompatible Paketnachrichten im gleichen
+Schema wie der bewaehrte MeshCore Packet Capture Dienst:
 
 ```json
 {
-  "type": "rx",
-  "pubkey": "...",
-  "packet": "...",
-  "payload_type": 1,
-  "route": 1,
-  "path_hash_size": 1,
-  "path_hash_count": 2,
-  "rssi": -80,
-  "snr": 28
+  "origin": "MBK GF WP MQTT",
+  "origin_id": "...",
+  "timestamp": "2026-07-16T12:00:00.000000+00:00",
+  "type": "PACKET",
+  "direction": "rx",
+  "time": "12:00:00",
+  "date": "16/7/2026",
+  "len": "42",
+  "packet_type": "4",
+  "route": "F",
+  "payload_len": "36",
+  "raw": "...",
+  "SNR": "7",
+  "RSSI": "-80",
+  "hash": "0123456789ABCDEF"
 }
 ```
 
-`type` ist `rx` fuer empfangene Pakete und `tx` fuer gesendete Pakete.
-
-Hinweis: Der MQTT-Broker-Eingang wurde erfolgreich getestet. Fuer die
-meshcorenetz.de Live-Ansicht kann ggf. noch eine Anpassung an deren
-erwartetes Payload-Format sinnvoll sein.
+`direction` ist `rx` fuer empfangene Pakete und `tx` fuer gesendete Pakete.
+`route` verwendet `F`, `D` oder `T`; Direct-Pakete enthalten zusaetzlich das
+kommagetrennte Feld `path`. Der MQTT-Broker-Eingang und erfolgreiche Publishes
+vom Wireless Paper wurden mit diesem Format getestet.
 
 ## Display
 
@@ -572,6 +604,33 @@ Wenn kein WLAN verfuegbar ist, laeuft der MeshCore/LoRa-Empfang weiter. Pakete
 werden lokal gezaehlt, Pfade und Aktivitaet werden weiterhin angezeigt, nur der
 MQTT-Publish schlaegt lokal fehl und erhoeht die Fehlerzaehler.
 
+Das MQTT-Feld `origin` wird aus dem aktuell gespeicherten MeshCore-Node-Namen
+gebildet. `origin_id`, MQTT-Client-ID und der `{PUBLIC_KEY}`-Teil des Topics
+werden aus der aktuellen Node-Identitaet erzeugt.
+
+## Sicherer Antennenwechsel bei defektem User-Button
+
+Der serielle oder ueber eine authentifizierte Admin-Mesh-Sitzung gesendete
+CLI-Befehl
+
+```text
+antenna.off
+```
+
+beendet WLAN/MQTT, legt den LoRa-Chip schlafen und versetzt den ESP32 in Deep
+Sleep. In diesem Wartungsmodus ist bewusst keine GPIO-Aufweckquelle aktiv;
+das Geraet startet erst wieder ueber die RESET-Taste. Nach der CLI-Bestaetigung
+und dem Verschwinden des seriellen Ports kann die Antenne gewechselt werden.
+Vor dem Tiefschlaf bleibt auf dem E-Ink-Display eine Wartungsseite mit
+`SX1262 AUS`, RESET-Hinweis sowie MQTT-Status, aktueller Minuten-Workload,
+Gesamtzahl der Publishes und Publish-Fehlern stehen.
+Lokal erfolgt die Abschaltung nach einer Sekunde. Ueber Mesh wartet das Geraet
+fuenf Sekunden, damit die CLI-Bestaetigung noch zurueckgesendet werden kann.
+
+Mit `show.cycle` laesst sich ein Display-Zyklus ein- und ausschalten. Er wechselt
+alle 15 Sekunden zwischen Hauptseite, Heatstrip und Load. Fuer eine eindeutige
+Steuerung stehen ausserdem `show.cycle on` und `show.cycle off` zur Verfuegung.
+
 ## Verifikation
 
 Host-Regressionstests fuer die Observer-Web/API-Logik:
@@ -596,7 +655,7 @@ Die GitHub Action `PR Build Check` fuehrt die Hosttests aus und baut danach die
 Build-Matrix. Damit sollen Upstream-/Merge-Aenderungen frueh auffallen, bevor
 sie auf dem Geraet landen.
 
-MQTT Subscribe-Test:
+Historischer MQTT Subscribe-Test (alter Broker, vor der DutchMeshCore-Umstellung):
 
 ```text
 Topic: meshcore/BWE/+/packets
@@ -614,9 +673,9 @@ Status: SUCCESS
 
 ## TODO Security Hardening
 
-- MQTT-Credentials fuer den Feldbetrieb rotieren und moeglichst pro Node eigene
-  User verwenden.
-- MQTT von Port 1883 auf TLS/8883 umstellen; Server-Zertifikat bzw. CA pruefen.
+- Alte gemeinsame MQTT-Credentials aus lokalen Secrets entfernen, sobald sie
+  fuer keinen klassischen TCP-Build mehr benoetigt werden.
+- Die eingebetteten TLS-Root-CAs bei kuenftigen Zertifikatswechseln pruefen.
 - MQTT-ACL serverseitig eng setzen: Publish nur auf das eigene Topic, keine
   Wildcards, kein Subscribe.
 - `ENABLE_PRIVATE_KEY_IMPORT` und `ENABLE_PRIVATE_KEY_EXPORT` fuer

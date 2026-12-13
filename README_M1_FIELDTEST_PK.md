@@ -343,3 +343,41 @@ SHA-256 von `ThinkNode_M1_fieldtest_pk.uf2`:
 ```text
 34d2f71113f80964f7b30770e17dd9fcbcb64fedb9e8a167ebae205e9e9403d8
 ```
+# KEEPALIVE-Antworten
+
+Die M1-Companion-Firmware beantwortet direkte Klartextnachrichten mit folgenden
+exakten Befehlen:
+
+- `KEEPALIVE`: direkte Statusantwort an den Absender
+- `KEEPALIVEC`: Statusantwort im konfigurierten Channel `MBKCHN1`
+
+Die Channel-Antwort auf `KEEPALIVEC` wird im erkannten Scope der eingegangenen
+Anfrage geflutet. Ist der Scope nicht aufloesbar, wird unscoped geflutet.
+
+Die Antwort enthaelt den Node-Namen, die Batteriespannung, den aktuellen Noise
+Floor sowie Hops, Scope und den Hash des letzten Repeaters vom zuletzt
+empfangenen Paket. Eine Position wird nur angehaengt, wenn gueltige Koordinaten
+vorliegen. Bei Direktempfang ist der letzte Repeater `-`; ein unbekannter Scope
+erscheint als Hex-Code. Channel-Nachrichten loesen die Automatik nicht aus,
+damit keine Antwortschleife entstehen kann. Fehlt `MBKCHN1`, erhaelt der
+direkte Absender eine entsprechende Fehlermeldung.
+
+Bei einer ueber Flood/Hops empfangenen `KEEPALIVE`-Anfrage wird die Antwort als
+neuer Flood im erkannten Eingangsscope gesendet. Hin- und Rueckweg duerfen damit
+unterschiedliche Repeater verwenden. Kann der Eingangsscope nicht aufgeloest
+werden, wird die Antwort unscoped geflutet. Bei direktem Empfang bleibt die
+Antwort eine direkte Nachricht.
+
+## Keepalive-Seite
+
+Die Display-Seite `KEEPALIVE` zeigt, ob automatische Antworten eingeschaltet
+sind, wie viele Keepalive-Befehle seit dem Start empfangen wurden, das Alter des
+letzten Empfangs sowie dessen Scope und letzten Repeater. Fuer die letzte
+direkte `KEEPALIVE`-Antwort zeigt `ACK` den Zustand `WAIT`, `OK`, `TIMEOUT` oder
+`FAIL`. `O` zaehlt bestaetigte Antworten, `T` die ACK-Timeouts. Channel-Antworten
+auf `KEEPALIVEC` besitzen kein Empfaenger-ACK.
+
+Ein Langdruck auf der Seite schaltet die Antwortfunktion zwischen `EIN` und
+`AUS`. Die Einstellung wird im Dateisystem gespeichert und bleibt nach einem
+Neustart erhalten. Auch im ausgeschalteten Zustand werden eingehende
+`KEEPALIVE`- und `KEEPALIVEC`-Befehle gezaehlt, aber nicht beantwortet.

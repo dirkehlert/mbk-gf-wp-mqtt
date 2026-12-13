@@ -46,6 +46,9 @@ class UITask {
   uint8_t _screen;
   bool _dump_mode;
   bool _remote_mode;
+  bool _cycle_enabled;
+  uint8_t _cycle_index;
+  unsigned long _next_cycle;
 
   void renderCurrScreen();
   void renderTopStats(int y = 0);
@@ -72,6 +75,9 @@ public:
     _screen = 0;
     _dump_mode = false;
     _remote_mode = false;
+    _cycle_enabled = false;
+    _cycle_index = 0;
+    _next_cycle = 0;
   }
   void begin(NodePrefs* node_prefs, const char* build_date, const char* firmware_version, MyMesh* mesh = nullptr);
   static uint8_t screenCount() {
@@ -88,12 +94,15 @@ public:
 
   void setRemoteMode(bool enabled);
   bool isRemoteMode() const { return _remote_mode; }
+  bool setCycleMode(bool enabled);
+  bool isCycleMode() const { return _cycle_enabled; }
   uint8_t currentScreen() const { return _screen; }
   bool showScreen(uint8_t screen, const char* status = nullptr);
   bool showScreenByName(const char* name, const char* status = nullptr);
   void showNext();
   void showPrevious();
   void refreshNow(const char* status = nullptr);
+  void renderAntennaOffScreen();
 
   void loop();
 };

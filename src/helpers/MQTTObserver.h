@@ -5,7 +5,11 @@
 #include <WiFi.h>
 #include <WiFiClient.h>
 #include <WiFiClientSecure.h>
+#ifdef MQTT_OBSERVER_DUTCH
+#include "DutchMqttClient.h"
+#else
 #include <PubSubClient.h>
+#endif
 #include <helpers/CommonCLI.h>
 
 class MQTTObserver {
@@ -13,7 +17,14 @@ class MQTTObserver {
   mesh::LocalIdentity *_identity;
   WiFiClient _plain_client;
   WiFiClientSecure _secure_client;
+#ifdef MQTT_OBSERVER_DUTCH
+  DutchMqttClient _mqtt;
+  uint32_t _token_issued_ms = 0;
+  bool _dutch_pending = false;
+  bool _ntp_started = false;
+#else
   PubSubClient _mqtt;
+#endif
   unsigned long _next_wifi_attempt;
   unsigned long _next_mqtt_attempt;
   uint32_t _packets_published;
@@ -30,6 +41,7 @@ class MQTTObserver {
   bool ensureWifi();
   bool ensureMqtt(uint32_t timestamp = 0);
   void disconnectMqtt();
+  void announceMqttConnection(uint32_t timestamp);
   void makeClientId(char *client_id, size_t len) const;
   void formatTopic(char *topic, size_t len) const;
   void formatStatusTopic(char *topic, size_t len) const;

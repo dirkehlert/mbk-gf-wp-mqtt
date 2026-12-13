@@ -90,6 +90,33 @@ class ObserverWebApiTests(unittest.TestCase):
         self.assertIn("mqtt on", self.mymesh)
         self.assertIn("web.view status", self.mymesh)
 
+    def test_mqtt_payload_matches_packet_capture_route_and_path_schema(self) -> None:
+        mqtt = read(ROOT / "src" / "helpers" / "MQTTObserver.cpp")
+        self.assertIn("case ROUTE_TYPE_TRANSPORT_DIRECT: route = 'T'", mqtt)
+        self.assertIn('\\"path\\":\\"%s\\"', mqtt)
+        self.assertNotIn('\\"score\\":\\"%d\\"', mqtt)
+        self.assertIn("_prefs->node_name[0] ? _prefs->node_name : MQTT_OBSERVER_ORIGIN", mqtt)
+        self.assertIn("origin, pubkey_hex, timestamp_str", mqtt)
+
+    def test_antenna_off_uses_reset_only_hibernate(self) -> None:
+        self.assertIn('strcmp(command, "antenna.off")', self.mymesh)
+        self.assertNotIn('sender_timestamp == 0 && (strcmp(command, "antenna.off")', self.mymesh)
+        self.assertIn("sender_timestamp == 0 ? 1 : 5", self.mymesh)
+        self.assertIn("hibernate(false);", self.mymesh)
+        self.assertIn("if (enable_button_wakeup)", self.mymesh)
+
+    def test_antenna_off_renders_shutdown_workload(self) -> None:
+        self.assertIn("renderAntennaOffScreen();", self.mymesh)
+        self.assertIn('print("SX1262 AUS")', self.uitask)
+        self.assertIn('print("Start: RESET-Taste druecken")', self.uitask)
+        self.assertIn('"Workload: %lu/min  Total: %lu"', self.uitask)
+
+    def test_show_cycle_rotates_status_heatstrip_and_load(self) -> None:
+        self.assertIn('strcmp(command, "show.cycle")', self.mymesh)
+        self.assertIn("SHOW_CYCLE_MILLIS     15000UL", self.uitask)
+        self.assertIn("cycle_screens[] = {0, 3, 4}", self.uitask)
+        self.assertIn("setCycleMode(enabled)", self.mymesh)
+
     def test_ui_init_does_not_allocate_version_with_strdup(self) -> None:
         self.assertNotIn("strdup", self.uitask)
         self.assertRegex(self.uitask, r"snprintf\(_version_info, sizeof\(_version_info\),")

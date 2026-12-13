@@ -13,6 +13,7 @@
 
 #define AUTO_OFF_MILLIS      20000  // 20 seconds
 #define REMOTE_AUTO_OFF_MILLIS 300000UL
+#define SHOW_CYCLE_MILLIS     15000UL
 #define BOOT_SCREEN_MILLIS   4000   // 4 seconds
 #define STATS_WINDOW_MILLIS  60000
 #define PATH_CHART_WIDTH     42
@@ -106,6 +107,43 @@ void UITask::renderTopStats(int y) {
   if (_mesh) {
     renderBattery(_mesh->getObserverBattMilliVolts(), _display->width() - 38, y);
   }
+}
+
+void UITask::renderAntennaOffScreen() {
+  if (!_display) return;
+
+  uint32_t mqtt_total = _mesh ? _mesh->getObserverMqttPublished() : 0;
+  uint32_t mqtt_window = mqtt_total - _prev_mqtt_total;
+  uint32_t mqtt_failures = _mesh ? _mesh->getObserverMqttPublishFailures() : 0;
+  const char* mqtt_status = _mesh ? _mesh->getObserverMqttStatus() : "n/a";
+  char line[48];
+
+  _display->turnOn();
+  _display->startFrame();
+  _display->setTextSize(1);
+  _display->setColor(DisplayDriver::GREEN);
+  _display->setCursor(UI_LEFT_MARGIN, 0);
+  _display->print("ANTENNENWECHSEL");
+
+  _display->setColor(DisplayDriver::LIGHT);
+  _display->setTextSize(2);
+  _display->setCursor(UI_LEFT_MARGIN, 22);
+  _display->print("SX1262 AUS");
+
+  _display->setTextSize(1);
+  _display->setCursor(UI_LEFT_MARGIN, 50);
+  _display->print("Antenne kann gewechselt werden");
+  _display->setCursor(UI_LEFT_MARGIN, 68);
+  _display->print("Start: RESET-Taste druecken");
+
+  snprintf(line, sizeof(line), "MQTT vor Stop: %s", mqtt_status);
+  _display->drawTextEllipsized(UI_LEFT_MARGIN, 88, _display->width() - UI_LEFT_MARGIN, line);
+  snprintf(line, sizeof(line), "Workload: %lu/min  Total: %lu",
+           (unsigned long)mqtt_window, (unsigned long)mqtt_total);
+  _display->drawTextEllipsized(UI_LEFT_MARGIN, 100, _display->width() - UI_LEFT_MARGIN, line);
+  snprintf(line, sizeof(line), "Publish-Fehler: %lu", (unsigned long)mqtt_failures);
+  _display->drawTextEllipsized(UI_LEFT_MARGIN, 112, _display->width() - UI_LEFT_MARGIN, line);
+  _display->endFrame();
 }
 
 static void drawPathRow(DisplayDriver* display, int x, int y, int width, const char* line) {
@@ -947,6 +985,19 @@ void UITask::setRemoteMode(bool enabled) {
   _status_until = millis() + 4000;
 }
 
+bool UITask::setCycleMode(bool enabled) {
+#ifdef FIELD_MONITOR_LITE
+  (void)enabled;
+  return false;
+#else
+  _cycle_enabled = enabled;
+  _cycle_index = 0;
+  _next_cycle = enabled ? millis() + SHOW_CYCLE_MILLIS : 0;
+  if (enabled) showScreen(0, "Cycle on: 15s");
+  return true;
+#endif
+}
+
 bool UITask::showScreen(uint8_t screen, const char* status) {
   if (screen >= screenCount()) return false;
   _screen = screen;
@@ -1001,6 +1052,15 @@ void UITask::refreshNow(const char* status) {
 }
 
 void UITask::loop() {
+#ifndef FIELD_MONITOR_LITE
+  if (_cycle_enabled && millis() >= _next_cycle) {
+    static const uint8_t cycle_screens[] = {0, 3, 4};
+    _cycle_index = (_cycle_index + 1) % (sizeof(cycle_screens) / sizeof(cycle_screens[0]));
+    showScreen(cycle_screens[_cycle_index]);
+    _next_cycle = millis() + SHOW_CYCLE_MILLIS;
+  }
+#endif
+
 #ifdef PIN_USER_BTN
   if (millis() >= _next_read) {
     int ev = user_btn.check();
